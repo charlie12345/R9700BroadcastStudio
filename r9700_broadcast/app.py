@@ -721,6 +721,10 @@ class Main(QMainWindow):
             self._set_background(bg, switch_mode=False)
         self._select_mode_tile(self.settings.mode)
         self._show_vertical(bool(self.cfg.get("vertical_panel", True)), save=False)
+        if self.cfg.get("mic_on") and self.mic_btn.isEnabled():
+            self.mic_btn.setChecked(True)     # AI noise removal was on last time
+        else:
+            self._toggle_mic(False)           # just sets the labels
 
     def _on_preview(self, img, a):
         self.view.set_frame(img, a)
@@ -1943,20 +1947,24 @@ class Main(QMainWindow):
         self._slider(f, "Max reduction (dB)", None, 6, 100, 1, "{:.0f}",
                      value=self.cfg.get("mic_atten", 100), on_change=self._on_atten)
         gl.addLayout(f)
-        self.mic_btn = QPushButton("Start noise-removal mic")
+        self.mic_btn = QPushButton("AI noise removal: OFF")
+        self.mic_btn.setObjectName("live")
         self.mic_btn.setCheckable(True)
         self.mic_btn.setEnabled(NoiseRemovalMic.available())
+        self.mic_btn.setToolTip("On/off switch. On: creates the “R9700 Broadcast Mic”, your mic with background "
+                                "noise removed. Remembered for next time.")
         self.mic_btn.toggled.connect(self._toggle_mic)
         gl.addWidget(self.mic_btn)
-        gl.addWidget(_hint("DeepFilterNet3 uses a few % of one CPU core. Choose “R9700 Broadcast Mic” as the "
-                           "microphone in Discord / Zoom / OBS."))
+        self.mic_state = _hint("")
+        gl.addWidget(self.mic_state)
+        gl.addWidget(_hint("DeepFilterNet3 uses a few % of one CPU core."))
         f = QFormLayout()
         self.raw_meter = LevelBar()
         self.ai_meter = LevelBar()
         f.addRow("Input (raw)", self.raw_meter)
         f.addRow("After AI", self.ai_meter)
         gl.addLayout(f)
-        self.mic_combo.currentIndexChanged.connect(lambda _: self._update_meters(restart=True))
+        self.mic_combo.currentIndexChanged.connect(self._on_mic_input)
         v.addWidget(g)
         g = QGroupBox("Recording levels")
         f = QFormLayout(g)
@@ -1979,14 +1987,27 @@ class Main(QMainWindow):
         if getattr(self, "mic_btn", None) is not None and self.mic_btn.isChecked():
             QTimer.singleShot(400, lambda: self._toggle_mic(True))
 
+    def _on_mic_input(self, _):
+        self.cfg["mic"] = self.mic_combo.currentData()
+        self.changed()
+        if self.mic_btn.isChecked():          # clean the newly chosen mic instead
+            self._toggle_mic(True)
+        else:
+            self._update_meters(restart=True)
+
     def _toggle_mic(self, on):
         if on:
             self.mic.start(self.mic_combo.currentData(), self.cfg.get("mic_atten", 100))
             self.cfg["mic"] = self.mic_combo.currentData()
-            self.changed()
         else:
             self.mic.stop()
-        self.mic_btn.setText("Stop noise-removal mic" if on else "Start noise-removal mic")
+        self.cfg["mic_on"] = bool(on)
+        self.changed()
+        self.mic_btn.setText("AI noise removal: ON" if on else "AI noise removal: OFF")
+        self.mic_state.setText(
+            "<b>On.</b> In your meeting / recording app choose <b>“R9700 Broadcast Mic (AI noise removal)”</b> "
+            "as the microphone. Apps still using your normal mic hear it unfiltered." if on else
+            "<b>Off.</b> Apps hear your mic as it is. Turn on to get the noise-removed “R9700 Broadcast Mic”.")
         QTimer.singleShot(800, lambda: self._update_meters(restart=True))   # "Auto" now means another mic
 
     def _fill_audio_combos(self):
@@ -2047,7 +2068,7 @@ class Main(QMainWindow):
         for kind, bars in self._meter_bars().items():
             m = self.meters.get(kind)
             tgt = targets.get(kind)
-            if m is not None and (restart or m.target != tgt or not m.alive):
+            if m is not None and (restart or m.target != tgt or not m.alive or m.missing):
                 m.stop()
                 self.meters.pop(kind)
                 m = None
@@ -2073,6 +2094,9 @@ class Main(QMainWindow):
             self.meter_timer.stop()
 
     def _tick_meters(self):
+        self._meter_ticks = getattr(self, "_meter_ticks", 0) + 1
+        if self._meter_ticks % 50 == 0 and any(m.missing for m in self.meters.values()):
+            self._update_meters()             # a device that was missing may have appeared (every 2 s)
         for kind, bars in self._meter_bars().items():
             m = self.meters.get(kind)
             for b in bars:
