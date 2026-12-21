@@ -1,9 +1,12 @@
 """Sources (camera / file) and sinks (virtual camera / recorder)."""
 from __future__ import annotations
 
+import fcntl
+import functools
 import glob
 import os
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -16,10 +19,65 @@ import numpy as np
 # Sources
 # ---------------------------------------------------------------------------------------------
 
+_VIDIOC_QUERYCAP = 0x80685600
+_V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+_V4L2_CAP_DEVICE_CAPS = 0x80000000
+
+
+def _v4l2_querycap(dev: str) -> tuple[str, str, bool] | None:
+    """Non-exclusive V4L2 capability check: returns (driver, card, is_video_capture) or None."""
+    buf = bytearray(104)
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        fcntl.ioctl(fd, _VIDIOC_QUERYCAP, buf)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    driver_b, card_b, _bus_b, _ver, caps, dev_caps = struct.unpack("16s32s32sIII", buf[:92])
+    driver = driver_b.split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+    card = card_b.split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+    eff = dev_caps if (caps & _V4L2_CAP_DEVICE_CAPS) else caps
+    return driver, card, bool(eff & _V4L2_CAP_VIDEO_CAPTURE)
+
+
+def camera_name(dev: str) -> str:
+    """Human-readable card name for a V4L2 device path (or empty string for non-V4L2)."""
+    if not dev or not dev.startswith("/dev/video"):
+        return ""
+    info = _v4l2_querycap(dev)
+    if info is not None and info[1]:
+        return info[1]
+    name_f = f"/sys/class/video4linux/{os.path.basename(dev)}/name"
+    if os.path.exists(name_f):
+        try:
+            return open(name_f).read().strip()
+        except OSError:
+            pass
+    return ""
+
+
 def list_cameras() -> list[tuple[str, str]]:
-    """[(path, label)] for real capture devices; skips our own loopback outputs."""
+    """[(path, label)] for real capture devices; skips our own loopback outputs and metadata nodes.
+
+    Uses non-exclusive VIDIOC_QUERYCAP so calling this never interrupts an active stream or wakes
+    a sleeping USB camera just to enumerate it.
+    """
     out = []
-    for dev in sorted(glob.glob("/dev/video*"), key=lambda p: int(p[10:])):
+    for dev in sorted(glob.glob("/dev/video*"), key=lambda p: int(p[10:]) if p[10:].isdigit() else 9999):
+        info = _v4l2_querycap(dev)
+        if info is not None:
+            driver, card, is_cap = info
+            if not is_cap:
+                continue
+            if "R9700 Broadcast" in card or "loopback" in card.lower() or "loopback" in driver.lower():
+                continue
+            name = card or dev
+            out.append((dev, f"{name} ({dev})"))
+            continue
         name_f = f"/sys/class/video4linux/{os.path.basename(dev)}/name"
         name = open(name_f).read().strip() if os.path.exists(name_f) else dev
         if "R9700 Broadcast" in name or "loopback" in name.lower():
@@ -35,9 +93,13 @@ def list_cameras() -> list[tuple[str, str]]:
 class FrameSource:
     """Background reader that always exposes the newest frame (drops stale ones = low latency)."""
 
+    DISCONNECT_SEC = 1.5
+    DISCONNECT_MIN_FAILS = 10
+
     def __init__(self, uri: str, width=1920, height=1080, fps=60, loop=True):
         self.uri, self.loop = uri, loop
         self.is_file = os.path.isfile(uri)
+        self.device_name = "" if self.is_file else camera_name(uri)
         if self.is_file:
             self.cap = cv2.VideoCapture(uri)
             self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30
@@ -52,27 +114,61 @@ class FrameSource:
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
             self.fps = self.cap.get(cv2.CAP_PROP_FPS) or fps
         if not self.cap.isOpened():
+            self.cap.release()
             raise RuntimeError(f"cannot open {uri}")
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._frame = None
         self._seq = 0
+        self.disconnected = False
+        self.error: str | None = None
+        self._cap_lock = threading.Lock()
+        self._cap_released = False
         self._cv = threading.Condition()
         self._stop = False
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
 
+    def _release_cap(self):
+        with self._cap_lock:
+            if not self._cap_released:
+                self._cap_released = True
+                try:
+                    self.cap.release()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def _run(self):
         period = 1.0 / self.fps
         nxt = time.perf_counter()
+        fail_count = 0
+        fail_since: float | None = None
         while not self._stop:
             ok, f = self.cap.read()
             if not ok:
                 if self.is_file and self.loop:
                     self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     continue
+                if not self.is_file:
+                    now = time.perf_counter()
+                    if fail_since is None:
+                        fail_since = now
+                    fail_count += 1
+                    node_gone = self.uri.startswith("/dev/video") and not os.path.exists(self.uri)
+                    stalled = (fail_count >= self.DISCONNECT_MIN_FAILS
+                               and (now - fail_since) >= self.DISCONNECT_SEC)
+                    if node_gone or stalled:
+                        # Release the V4L2 fd immediately so Linux can reclaim /dev/video0 on replug
+                        self._release_cap()
+                        with self._cv:
+                            self.disconnected = True
+                            self.error = f"Camera disconnected ({self.uri})"
+                            self._cv.notify_all()
+                        return
                 time.sleep(0.01)
                 continue
+            fail_count = 0
+            fail_since = None
             with self._cv:
                 self._frame = f
                 self._seq += 1
@@ -86,15 +182,20 @@ class FrameSource:
     def read(self, last_seq=-1, timeout=1.0):
         """Block until a frame newer than last_seq exists. Returns (seq, frame) or (last_seq, None)."""
         with self._cv:
-            self._cv.wait_for(lambda: self._seq != last_seq or self._stop, timeout)
-            if self._seq == last_seq:
+            self._cv.wait_for(
+                lambda: (self._frame is not None and self._seq != last_seq) or self._stop or self.disconnected,
+                timeout,
+            )
+            if self._frame is None or self._seq == last_seq:
                 return last_seq, None
             return self._seq, self._frame
 
     def close(self):
         self._stop = True
+        with self._cv:
+            self._cv.notify_all()
         self._t.join(timeout=2)
-        self.cap.release()
+        self._release_cap()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -197,6 +298,27 @@ def resolve_desktop(choice: str | None) -> str | None:
     return f"{sink}.monitor" if sink else None
 
 
+@functools.lru_cache(maxsize=1)
+def _ffmpeg_accepts_input_thread_queue_size() -> bool:
+    """FFmpeg 9+ removed input-side -thread_queue_size (keeping only the muxer option)."""
+    if shutil.which("ffmpeg") is None:
+        return False
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-thread_queue_size", "8",
+             "-f", "rawvideo", "-pix_fmt", "bgra", "-s", "2x2", "-i", os.devnull,
+             "-t", "0", "-f", "null", "-"],
+            capture_output=True, timeout=5,
+        )
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _in_queue_args(size: int) -> list[str]:
+    return ["-thread_queue_size", str(size)] if _ffmpeg_accepts_input_thread_queue_size() else []
+
+
 class _AudioTrack:
     """One pw-record capture fed to ffmpeg through its own pipe."""
 
@@ -253,10 +375,10 @@ class Recorder:
         # raw inputs need no probing; ffmpeg's default 5 s analysis of the audio pipe would block the
         # first video frames for seconds
         raw = ["-probesize", "32", "-analyzeduration", "0"]
-        cmd += ["-thread_queue_size", "64", *raw, "-use_wallclock_as_timestamps", "1",
+        cmd += [*_in_queue_args(64), *raw, "-use_wallclock_as_timestamps", "1",
                 "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{width}x{height}", "-i", "pipe:0"]
         for t in self.tracks:
-            cmd += ["-thread_queue_size", "1024", *raw, "-f", "s16le", "-ar", str(self.RATE),
+            cmd += [*_in_queue_args(1024), *raw, "-f", "s16le", "-ar", str(self.RATE),
                     "-ac", str(t.channels), "-i", f"pipe:{t.fd_r}"]
         cmd += ["-map", "0:v"]
         for i, _ in enumerate(self.tracks):
@@ -394,7 +516,18 @@ class Recorder:
         self.send_bgra(np.dstack([rgb[..., ::-1], a]))
 
     def close(self):
-        self._vq.put(None)
+        if self._vt.is_alive():
+            while True:
+                try:
+                    self._vq.put(None, timeout=0.2)
+                    break
+                except Exception:  # noqa: BLE001
+                    if not self._vt.is_alive():
+                        break
+                    try:
+                        self._vq.get_nowait()
+                    except Exception:  # noqa: BLE001
+                        pass
         self._vt.join(timeout=30)
         self._closing = True
         for t in self.tracks:
