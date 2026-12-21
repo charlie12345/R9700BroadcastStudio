@@ -38,6 +38,8 @@ class Settings:
     clip_black: float = 0.02    # alpha below -> 0
     clip_white: float = 0.98    # alpha above -> 1
     decontaminate: bool = True  # use predicted straight foreground colour on edges
+    edge_refine: float = 0.0    # RGB guided-filter edge snap on alpha boundary 0..1
+    spill_suppress: float = 0.0 # extra edge colour-fringe suppression 0..1
     temporal_smooth: float = 0.5  # stabiliser blend for per-frame engines 0..1 (RVM is recurrent already)
     # clean plate
     plate_sensitivity: float = 0.10  # colour distance counting as 'changed' vs the empty room
@@ -49,9 +51,24 @@ class Settings:
     bg_blur: float = 0.0        # blur the replacement image/video (depth of field) 0..1
     bg_fit: str = "cover"       # cover (crop to fill) | contain (letterbox) | stretch
     light_wrap: float = 0.25    # bleed background light over subject edges
-    # subject
+    color_match: float = 0.0    # auto-harmonise subject colour tint to replacement background 0..1
+    # subject look & colour grade (GPU, sync-free)
     relight: float = 0.0        # virtual key light: subject exposure lift 0..1
     vignette: float = 0.0
+    exposure: float = 0.0       # -1..+1 stops
+    contrast: float = 1.0       # 0.5..1.5
+    saturation: float = 1.0     # 0..2.0
+    temperature: float = 0.0    # -1 (cool) .. +1 (warm)
+    sharpen: float = 0.0        # 0..1 unsharp mask on subject
+    skin_smooth: float = 0.0    # 0..1 edge-preserving detail smoothing on subject
+    # broadcast overlays & privacy hold
+    lower_third_on: bool = False
+    lower_third_name: str = ""
+    lower_third_sub: str = ""
+    lower_third_style: str = "broadcast"  # broadcast | minimal | glass | card
+    lower_third_pos: str = "left"         # left | center | right
+    privacy_mode: str = "none"            # none | freeze | slate
+    privacy_text: str = "Be Right Back"
     # framing
     auto_frame: bool = False
     frame_zoom: float = 1.6     # how tight auto-frame crops (1 = no zoom)
@@ -147,6 +164,90 @@ def refine_alpha(a: torch.Tensor, s: Settings, scale: float) -> torch.Tensor:
     if s.feather * scale >= 0.5:
         a = gaussian_blur(a, s.feather * scale)
     return a
+
+
+def apply_edge_refine(src: torch.Tensor, a: torch.Tensor, strength: float, scale: float) -> torch.Tensor:
+    """Snap the alpha boundary to full-colour RGB image edges via 3-channel guided filtering.
+    Applied selectively along the boundary transition band so solid interior/exterior never drift."""
+    if strength <= 0.0:
+        return a
+    from .matting import guided_filter
+    H, W = a.shape[-2:]
+    h2, w2 = max(32, H // 2), max(32, W // 2)
+    a_lo = F.interpolate(a.float(), size=(h2, w2), mode="bilinear", align_corners=False)
+    r = max(2, int(round(4 * scale)))
+    snapped = guided_filter(src.float(), a_lo, r=r, eps=1.5e-3).float()
+    # Restrict influence to a generous edge band around the alpha transition
+    dil = F.max_pool2d(a_lo, 9, 1, 4)
+    ero = -F.max_pool2d(-a_lo, 9, 1, 4)
+    band = F.interpolate((dil - ero).clamp(0, 1), size=(H, W), mode="bilinear", align_corners=False)
+    w = (band * float(strength)).clamp(0, 1)
+    return (a.float() * (1 - w) + snapped * w).clamp(0, 1)
+
+
+def apply_spill_suppress(fg: torch.Tensor, src: torch.Tensor, a: torch.Tensor, strength: float) -> torch.Tensor:
+    """Extra edge-only foreground decontamination to strip room-light / screen / wall colour bleed
+    from semi-transparent hair and boundary pixels without altering the solid subject interior."""
+    if strength <= 0.0:
+        return fg
+    from .matting import blur_fusion_foreground
+    clean = blur_fusion_foreground(src.float(), a.float(), scale=0.25).float()
+    # Peaks at a = 0.5 (semi-transparent edge), zero at a = 0 and a = 1
+    edge_w = (4.0 * a * (1.0 - a)).clamp(0, 1) * float(strength)
+    return (fg * (1.0 - edge_w) + clean * edge_w).clamp(0, 1)
+
+
+def apply_color_grade(fg: torch.Tensor, s: Settings, scale: float) -> torch.Tensor:
+    """GPU broadcast colour grade + edge-preserving skin smooth + unsharp mask. Zero cost at defaults."""
+    if (s.exposure == 0.0 and s.contrast == 1.0 and s.saturation == 1.0
+            and s.temperature == 0.0 and s.sharpen <= 0.0 and s.skin_smooth <= 0.0):
+        return fg
+    x = fg
+    if s.skin_smooth > 0.0:
+        # Edge-preserving detail smoothing: preserves strong edges (eyes, glasses, hair)
+        blur = gaussian_blur(x, max(1.0, 2.8 * scale))
+        diff = (x - blur).abs().amax(1, keepdim=True)
+        preserve = (1.0 - (diff / 0.08).clamp(0, 1)) * (0.75 * float(s.skin_smooth))
+        x = x * (1.0 - preserve) + blur * preserve
+    if s.sharpen > 0.0:
+        blur = gaussian_blur(x, max(0.8, 1.3 * scale))
+        x = (x + (x - blur) * (1.1 * float(s.sharpen))).clamp(0, 1)
+    if s.exposure != 0.0:
+        gain = 2.0 ** (float(s.exposure) * 0.85)
+        x = (x * gain).clamp(0, 1)
+    if s.contrast != 1.0:
+        x = ((x - 0.5) * float(s.contrast) + 0.5).clamp(0, 1)
+    if s.temperature != 0.0:
+        t = float(s.temperature) * 0.14
+        # Warm shifts R up / B down; Cool shifts B up / R down, keeping green anchored
+        r = x[:, 0:1] * (1.0 + t)
+        g = x[:, 1:2] * (1.0 + 0.15 * t)
+        b = x[:, 2:3] * (1.0 - t)
+        x = torch.cat([r, g, b], 1).clamp(0, 1)
+    if s.saturation != 1.0:
+        luma = 0.2126 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.0722 * x[:, 2:3]
+        x = (luma + (x - luma) * float(s.saturation)).clamp(0, 1)
+    return x
+
+
+def apply_color_match(fg: torch.Tensor, bg: torch.Tensor, a: torch.Tensor, strength: float) -> torch.Tensor:
+    """Harmonise subject colour temperature/tint toward the virtual background (sync-free on GPU).
+    Shifts chromaticity gently while preserving natural subject luminance."""
+    if strength <= 0.0:
+        return fg
+    # Downsample for negligible cost
+    bg_m = F.avg_pool2d(bg, 8).mean(dim=(2, 3), keepdim=True).clamp(min=0.05)
+    a_lo = F.avg_pool2d(a, 8)
+    fg_lo = F.avg_pool2d(fg, 8)
+    w_sum = a_lo.sum(dim=(2, 3), keepdim=True).clamp(min=1.0)
+    fg_m = ((fg_lo * a_lo).sum(dim=(2, 3), keepdim=True) / w_sum).clamp(min=0.05)
+    # Normalise each mean by its luminance so we transfer ambient colour tint, not brightness
+    bg_tint = bg_m / bg_m.mean(dim=1, keepdim=True).clamp(min=0.05)
+    fg_tint = fg_m / fg_m.mean(dim=1, keepdim=True).clamp(min=0.05)
+    ratio = (bg_tint / fg_tint).clamp(0.72, 1.38)
+    k = float(strength) * 0.45
+    gain = 1.0 + (ratio - 1.0) * k
+    return (fg * gain).clamp(0, 1)
 
 
 class AutoFramer:
@@ -506,8 +607,11 @@ class Compositor:
         self.background: torch.Tensor | None = None   # (1,3,H,W) replacement background (image)
         self.background_src = None                     # callable(h,w,device)->tensor for video bgs
         self.out_alpha: torch.Tensor | None = None     # alpha of the last output (transparent mode)
+        self.last_refined_alpha: torch.Tensor | None = None  # refined alpha for preview diagnostics
         self._const: dict = {}
         self._bg_cache = None                          # (key, tensor) blurred static background
+        self._overlays = None                          # overlays.OverlayCache (lazy)
+        self._frozen: tuple | None = None              # (out, out_alpha) when privacy_mode == "freeze"
 
     def set_background(self, img: torch.Tensor | None):
         self.background = img
@@ -557,6 +661,22 @@ class Compositor:
         H, W = src.shape[-2:]
         scale = H / 1080.0
         self.out_alpha = None
+        self.last_refined_alpha = None
+
+        # Privacy / Hold modes: instant freeze-frame or branded studio slate
+        if s.privacy_mode == "slate":
+            if self._overlays is None:
+                from .overlays import OverlayCache
+                self._overlays = OverlayCache()
+            self._frozen = None
+            return self._overlays.privacy_slate(H, W, src.device, s.privacy_text)
+        if s.privacy_mode == "freeze" and self._frozen is not None and self._frozen[0].shape == (1, 3, H, W):
+            out_f, alpha_f = self._frozen
+            self.out_alpha = alpha_f
+            return out_f
+        if s.privacy_mode != "freeze":
+            self._frozen = None
+
         if s.mirror:
             # mirror the camera, never the background: a shared screen or a picture with text in it
             # must not come out backwards
@@ -578,11 +698,23 @@ class Compositor:
                 fgr = (clean.float() + (fgr.float() - src.float())).clamp(0, 1)
             src = clean
         if s.mode == "off" or alpha is None:
-            out = src.float()
+            out = apply_color_grade(src.float(), s, scale)
         else:
             a = refine_alpha(alpha, s, scale)
-            fg = (fgr if (s.decontaminate and fgr is not None) else src).float()
+            if s.edge_refine > 0:
+                a = apply_edge_refine(src, a, s.edge_refine, scale)
+            self.last_refined_alpha = a
             img = src.float()
+            if s.decontaminate and fgr is not None:
+                # Keep 100% native sharp camera pixels inside the solid subject core (a >= 0.96),
+                # and use the neural straight foreground colour across the semi-transparent edge band.
+                core_w = ((a - 0.90) / 0.10).clamp(0, 1)
+                fg = img * core_w + fgr.float() * (1.0 - core_w)
+            else:
+                fg = img
+            if s.spill_suppress > 0:
+                fg = apply_spill_suppress(fg, img, a, s.spill_suppress)
+            fg = apply_color_grade(fg, s, scale)
             if s.relight > 0:
                 key_light, _ = self._grid(H, W, src.device)
                 fg = 1 - (1 - fg) ** (1 + s.relight * (0.6 + 0.8 * key_light))
@@ -598,9 +730,9 @@ class Compositor:
             else:
                 if s.mode == "blur":
                     sigma = 4 + 60 * s.blur_strength * scale
-                    # normalised convolution in ONE pass: blur [img*(1-a), (1-a)] together, so the
-                    # subject never bleeds into the blurred background (no halo)
-                    inv = 1 - a
+                    # normalised convolution in ONE pass: steeper exclusion weight (1-a)^1.4 keeps
+                    # soft hair fringes from leaking a faint halo into heavy background blur
+                    inv = (1 - a).clamp(0, 1) ** 1.4
                     both = gaussian_blur(torch.cat([img * inv, inv, img], 1), sigma)
                     w = both[:, 3:4]
                     # where the subject covers the whole blur window fall back to the plain blur
@@ -617,6 +749,9 @@ class Compositor:
 
                 if s.bg_dim > 0 and s.mode in ("blur", "replace"):
                     bg = bg * (1 - s.bg_dim)
+
+                if s.color_match > 0 and s.mode in ("blur", "replace"):
+                    fg = apply_color_match(fg, bg, a, s.color_match)
 
                 if under is not None:     # drawings on the background, under you
                     bg, _ = over(bg, None, under)
@@ -657,13 +792,24 @@ class Compositor:
                     self.out_alpha = self.framer.crop(self.out_alpha, box)
 
         if s.mode != "matte":
+            if s.lower_third_on and (s.lower_third_name.strip() or s.lower_third_sub.strip()):
+                if self._overlays is None:
+                    from .overlays import OverlayCache
+                    self._overlays = OverlayCache()
+                lt = self._overlays.lower_third(H, W, src.device, True, s.lower_third_name,
+                                                s.lower_third_sub, s.lower_third_style, s.lower_third_pos)
+                if lt is not None:
+                    out, self.out_alpha = over(out.float(), self.out_alpha, lt)
             if strokes is not None and under is None:
                 out, self.out_alpha = over(out.float(), self.out_alpha, strokes)
             if mag is not None:
                 out = magnify(out, *mag)
             if live is not None:
                 out, self.out_alpha = over(out.float(), self.out_alpha, live)
-        return out.clamp(0, 1)
+        out = out.clamp(0, 1)
+        if s.privacy_mode == "freeze":
+            self._frozen = (out.clone(), self.out_alpha.clone() if self.out_alpha is not None else None)
+        return out
 
     def _annotation_layers(self, H, W, device):
         ann = self.annotations

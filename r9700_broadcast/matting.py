@@ -55,24 +55,62 @@ def box_filter(x: torch.Tensor, r: int) -> torch.Tensor:
 
 
 def guided_filter(guide: torch.Tensor, src: torch.Tensor, r: int, eps: float) -> torch.Tensor:
-    """Fast guided filter (He et al.): low-res coefficients, applied to full-res guide.
+    """Fast RGB guided filter (He et al. 2013): low-res 3x3 colour covariance, applied to full-res guide.
 
-    guide: (1,3,H,W) full res; src: (1,1,h,w) any res. Returns (1,1,H,W).
+    Using full 3-channel RGB covariance preserves iso-luminant colour boundaries (e.g. dark headset
+    or coloured clothing against a background of similar brightness) that a grayscale guide smears.
+    guide: (1,3,H,W) or (1,1,H,W) full res; src: (1,1,h,w) any res. Returns (1,1,H,W).
     """
     H, W = guide.shape[-2:]
     h, w = src.shape[-2:]
     g_lo = F.interpolate(guide, size=(h, w), mode="bilinear", align_corners=False).float()
     s = src.float()
-    gray = g_lo.mean(1, keepdim=True)
-    mean_g = box_filter(gray, r)
-    mean_s = box_filter(s, r)
-    cov = box_filter(gray * s, r) - mean_g * mean_s
-    var = box_filter(gray * gray, r) - mean_g * mean_g
-    a = cov / (var + eps)
-    b = mean_s - a * mean_g
-    a = F.interpolate(box_filter(a, r), size=(H, W), mode="bilinear", align_corners=False)
-    b = F.interpolate(box_filter(b, r), size=(H, W), mode="bilinear", align_corners=False)
-    out = a * guide.float().mean(1, keepdim=True) + b
+    if g_lo.shape[1] == 1:
+        mean_g = box_filter(g_lo, r)
+        mean_s = box_filter(s, r)
+        cov = box_filter(g_lo * s, r) - mean_g * mean_s
+        var = box_filter(g_lo * g_lo, r) - mean_g * mean_g
+        a = cov / (var + eps)
+        b = mean_s - a * mean_g
+        ab = F.interpolate(box_filter(torch.cat([a, b], 1), r), size=(H, W), mode="bilinear", align_corners=False)
+        out = ab[:, :1] * guide.float() + ab[:, 1:2]
+        return out.clamp_(0, 1).to(guide.dtype)
+
+    # Batched mean of [R, G, B, s]
+    means = box_filter(torch.cat([g_lo, s], 1), r)
+    mr, mg, mb, ms = means[:, 0:1], means[:, 1:2], means[:, 2:3], means[:, 3:4]
+    Ir, Ig, Ib = g_lo[:, 0:1], g_lo[:, 1:2], g_lo[:, 2:3]
+
+    # Batched second moments: 6 symmetric covariance terms + 3 cross-covariance terms
+    prod = torch.cat([Ir * Ir, Ir * Ig, Ir * Ib, Ig * Ig, Ig * Ib, Ib * Ib, Ir * s, Ig * s, Ib * s], 1)
+    mp = box_filter(prod, r)
+    vrr = mp[:, 0:1] - mr * mr + eps
+    vrg = mp[:, 1:2] - mr * mg
+    vrb = mp[:, 2:3] - mr * mb
+    vgg = mp[:, 3:4] - mg * mg + eps
+    vgb = mp[:, 4:5] - mg * mb
+    vbb = mp[:, 5:6] - mb * mb + eps
+    cr = mp[:, 6:7] - mr * ms
+    cg = mp[:, 7:8] - mg * ms
+    cb = mp[:, 8:9] - mb * ms
+
+    # Analytical 3x3 symmetric inverse via cofactors (positive-definite because eps > 0)
+    crr = vgg * vbb - vgb * vgb
+    crg = vgb * vrb - vrg * vbb
+    crb = vrg * vgb - vgg * vrb
+    cgg = vrr * vbb - vrb * vrb
+    cgb = vrg * vrb - vrr * vgb
+    cbb = vrr * vgg - vrg * vrg
+    det = (vrr * crr + vrg * crg + vrb * crb).clamp_min(1e-12)
+
+    ar = (crr * cr + crg * cg + crb * cb) / det
+    ag = (crg * cr + cgg * cg + cgb * cb) / det
+    ab_ = (crb * cr + cgb * cg + cbb * cb) / det
+    b = ms - (ar * mr + ag * mg + ab_ * mb)
+
+    coeff = box_filter(torch.cat([ar, ag, ab_, b], 1), r)
+    coeff = F.interpolate(coeff, size=(H, W), mode="bilinear", align_corners=False)
+    out = (coeff[:, :3] * guide.float()).sum(1, keepdim=True) + coeff[:, 3:4]
     return out.clamp_(0, 1).to(guide.dtype)
 
 
@@ -353,6 +391,43 @@ class PlateAssist:
         self.full = None
         self.chair_mask = None
         self._acc = []
+
+    def save(self, path: str) -> bool:
+        """Persist captured clean plate on disk so fixed-camera studios don't re-capture every launch."""
+        if not self.ready:
+            return False
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {
+            "plate": self.plate.detach().cpu(),
+            "noise": self.noise.detach().cpu(),
+            "full": None if self.full is None else self.full.detach().cpu(),
+            "chair_mask": None if self.chair_mask is None else self.chair_mask.detach().cpu(),
+            "full_shape": tuple(self.full_shape) if self.full_shape is not None else None,
+        }
+        tmp = path + ".tmp"
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+        return True
+
+    def load(self, path: str, device) -> bool:
+        """Reload a previously persisted clean plate onto `device`."""
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            data = torch.load(path, map_location="cpu", weights_only=True)
+            if not isinstance(data, dict) or data.get("plate") is None or data.get("noise") is None:
+                return False
+            dev = torch.device(device)
+            self.plate = data["plate"].to(dev)
+            self.noise = data["noise"].to(dev)
+            self.full = None if data.get("full") is None else data["full"].to(dev)
+            self.chair_mask = None if data.get("chair_mask") is None else data["chair_mask"].to(dev)
+            fs = data.get("full_shape")
+            self.full_shape = torch.Size(fs) if fs is not None else None
+            self._acc = []
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     def add_sample(self, img: torch.Tensor, n_target=30):
         if len(self._acc) % 6 == 0:            # a few full-res frames for the chair cut-out

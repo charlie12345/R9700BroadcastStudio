@@ -46,6 +46,7 @@ class Studio:
         self.engine_kind = None
         self.engine = None
         self.capturing_plate = False
+        self.plate_path: str | None = None
         self.stats = {"ms_total": 0.0, "ms_matte": 0.0, "fps": 0.0}
         self._last_t = None
         self.set_engine(engine)
@@ -107,10 +108,31 @@ class Studio:
                 pass
             self.face_tracker = None
 
-    def start_plate_capture(self):
+    def start_plate_capture(self, save_path: str | None = None):
         with self.lock:
             self.plate.clear()
+            if save_path is not None:
+                self.plate_path = save_path
             self.capturing_plate = True
+
+    def load_plate(self, path: str | None) -> bool:
+        with self.lock:
+            self.plate_path = path
+            if path and self.plate.load(path, self.device):
+                return True
+            self.plate.clear()
+            return False
+
+    def clear_plate(self, remove_file: bool = True):
+        with self.lock:
+            self.plate.clear()
+            if remove_file and self.plate_path:
+                import os
+                try:
+                    if os.path.exists(self.plate_path):
+                        os.unlink(self.plate_path)
+                except OSError:
+                    pass
 
     def set_background_image(self, rgb: np.ndarray | None):
         with self.lock:
@@ -162,7 +184,10 @@ class Studio:
         self.compositor.framer = AutoFramer()
         for mode in MODES:
             for extra in ({}, {"auto_frame": True, "feather": 2.0, "choke": 1.0, "vignette": 0.3,
-                              "relight": 0.3, "denoise": 0.3, "bg_blur": 0.5, "mirror": True},
+                              "relight": 0.3, "denoise": 0.3, "bg_blur": 0.5, "mirror": True,
+                              "edge_refine": 0.5, "spill_suppress": 0.5, "color_match": 0.4,
+                              "exposure": 0.1, "contrast": 1.05, "saturation": 1.1,
+                              "temperature": 0.1, "sharpen": 0.2, "skin_smooth": 0.2},
                           {"choke": -1.0, "feather": 6.0},
                           {"layout": "cameo", "cameo_pop": True, "cameo_ring": "rainbow", "mirror": True},
                           {"layout": "cameo", "cameo_shape": "cutout", "cameo_fill": "camera"}):
@@ -182,6 +207,11 @@ class Studio:
             if self.capturing_plate:
                 if self.plate.add_sample(src):
                     self.capturing_plate = False
+                    if self.plate_path:
+                        try:
+                            self.plate.save(self.plate_path)
+                        except Exception:  # noqa: BLE001
+                            pass
             if s.mode == "off":
                 return self.compositor(src, None, None, s), None, None, src
             t0 = time.perf_counter()
